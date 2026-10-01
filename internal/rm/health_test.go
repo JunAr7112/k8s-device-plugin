@@ -20,10 +20,13 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/klog/v2"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
@@ -296,6 +299,12 @@ func (f *fakeNvmlLib) DeviceGetHandleByUUID(string) (nvml.Device, nvml.Return) {
 	return f.handle, f.ret
 }
 
+func (*fakeNvmlLib) DeviceGetCount() (int, nvml.Return) { return 1, nvml.SUCCESS }
+
+func (f *fakeNvmlLib) DeviceGetHandleByIndex(int) (nvml.Device, nvml.Return) {
+	return f.handle, f.ret
+}
+
 // fakeMigHandle is a minimal nvml.Device test double for a MIG device handle.
 type fakeMigHandle struct {
 	nvml.Device
@@ -435,6 +444,7 @@ func TestGroupByParent(t *testing.T) {
 // value queries with a fixed result.
 type fakeFieldValuesDevice struct {
 	nvml.Device
+	mu               sync.Mutex
 	ret              nvml.Return
 	value            nvml.FieldValue
 	reads            int
@@ -443,6 +453,8 @@ type fakeFieldValuesDevice struct {
 }
 
 func (f *fakeFieldValuesDevice) GetFieldValues(values []nvml.FieldValue) nvml.Return {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.reads++
 	values[0] = f.value
 	return f.ret
@@ -457,6 +469,13 @@ func (f *fakeFieldValuesDevice) RegisterEvents(mask uint64, _ nvml.EventSet) nvm
 	return nvml.SUCCESS
 }
 
+// setRecoveryAction changes the action while checkHealth may be reading it.
+func (f *fakeFieldValuesDevice) setRecoveryAction(action nvml.DeviceGpuRecoveryAction) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.value = recoveryActionValue(action)
+}
+
 func recoveryActionValue(action nvml.DeviceGpuRecoveryAction) nvml.FieldValue {
 	value := nvml.FieldValue{ValueType: uint32(nvml.VALUE_TYPE_UNSIGNED_INT)}
 	//nolint:gosec  // GPU recovery actions are small enum values.
@@ -464,7 +483,7 @@ func recoveryActionValue(action nvml.DeviceGpuRecoveryAction) nvml.FieldValue {
 	return value
 }
 
-func TestSendGpuRecoveryActionHealth(t *testing.T) {
+func TestGetGpuRecoveryActionHealth(t *testing.T) {
 	const parentUUID = "GPU-A"
 
 	testCases := []struct {
@@ -508,23 +527,16 @@ func TestSendGpuRecoveryActionHealth(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.description, func(t *testing.T) {
-			mig1 := &Device{Device: pluginapi.Device{ID: "MIG-GPU-A/1/0"}}
-			mig2 := &Device{Device: pluginapi.Device{ID: "MIG-GPU-A/2/0"}}
-			health := make(chan *Device, 2)
-
 			var logs strings.Builder
 			t.Cleanup(klog.CaptureState().Restore)
 			klog.LogToStderr(false)
 			klog.SetOutput(&logs)
 
-			healthy := sendGpuRecoveryActionHealth(make(chan any), tc.gpu, parentUUID, []*Device{mig1, mig2}, health)
+			status := getGpuRecoveryActionHealth(tc.gpu, parentUUID)
 			if tc.wantLog != "" {
 				require.Contains(t, logs.String(), tc.wantLog)
 			}
-			require.Equal(t, tc.expected == pluginapi.Healthy, healthy)
-			require.Len(t, health, 2)
-			requireHealthUpdate(t, health, mig1, tc.expected)
-			requireHealthUpdate(t, health, mig2, tc.expected)
+			require.Equal(t, tc.expected, status)
 		})
 	}
 }
@@ -540,31 +552,41 @@ func requireHealthUpdate(t *testing.T, health <-chan *Device, d *Device, status 
 	require.Empty(t, d.Health)
 }
 
-func TestSendGpuRecoveryActionHealthReturnsOnStop(t *testing.T) {
-	stop := make(chan any)
-	close(stop)
-	gpu := &fakeFieldValuesDevice{value: recoveryActionValue(nvml.GPU_RECOVERY_ACTION_NONE)}
-	devices := []*Device{{Device: pluginapi.Device{ID: "GPU-A"}}}
-	require.False(t, sendGpuRecoveryActionHealth(stop, gpu, "GPU-A", devices, make(chan *Device)))
-}
-
 type waitResult struct {
 	before func()
 	event  nvml.EventData
 	ret    nvml.Return
 }
 
+// fakeHealthEventSet is waited on by the shared health watch goroutine, not by checkHealth.
 type fakeHealthEventSet struct {
 	nvml.EventSet
 	results []waitResult
-	stop    chan any
+	// ready is closed once checkHealth has subscribed, so that no result is delivered to nobody.
+	ready chan struct{}
+	// drained is closed once checkHealth has handled every result.
+	drained     chan struct{}
+	handshaken  bool
+	drainClosed bool
 }
 
+// Wait precedes each result with a skipped event. checkHealth receives that event only after it
+// has handled everything before it, so the hook of the next result cannot race with that handling.
 func (s *fakeHealthEventSet) Wait(uint32) (nvml.EventData, nvml.Return) {
+	<-s.ready
+	if !s.handshaken {
+		s.handshaken = true
+		return nvml.EventData{EventType: nvml.EventTypeSingleBitEccError}, nvml.SUCCESS
+	}
 	if len(s.results) == 0 {
-		close(s.stop)
+		if !s.drainClosed {
+			s.drainClosed = true
+			close(s.drained)
+		}
+		time.Sleep(time.Millisecond)
 		return nvml.EventData{}, nvml.ERROR_TIMEOUT
 	}
+	s.handshaken = false
 	next := s.results[0]
 	s.results = s.results[1:]
 	if next.before != nil {
@@ -599,10 +621,25 @@ func checkHealthReports(t *testing.T, gpu *fakeFieldValuesDevice, disabled strin
 	t.Setenv(envEnableHealthChecks, "")
 	device := &Device{Device: pluginapi.Device{ID: healthTestGPU}}
 	stop := make(chan any)
-	set := &fakeHealthEventSet{stop: stop, results: events}
-	manager := &nvmlResourceManager{nvml: &fakeNvmlLib{handle: gpu, set: set}}
+	set := &fakeHealthEventSet{results: events, ready: make(chan struct{}), drained: make(chan struct{})}
+	lib := &fakeNvmlLib{handle: gpu, set: set}
+	manager := &nvmlResourceManager{nvml: lib, watch: newHealthWatch(lib)}
 	health := make(chan *Device, len(events)+1)
-	require.NoError(t, manager.checkHealth(stop, Devices{device.ID: device}, health))
+	done := make(chan error, 1)
+	go func() {
+		done <- manager.checkHealth(stop, Devices{device.ID: device}, health)
+	}()
+
+	waitForSubscribers(t, manager.watch, 1)
+	close(set.ready)
+	select {
+	case <-set.drained:
+	case <-time.After(5 * time.Second):
+		t.Fatal("checkHealth did not handle every event")
+	}
+	require.Eventually(t, func() bool { return len(health) >= len(want) }, time.Second, time.Millisecond)
+	close(stop)
+	require.NoError(t, <-done)
 	require.Len(t, health, len(want))
 	for _, status := range want {
 		requireHealthUpdate(t, health, device, status)
@@ -639,14 +676,14 @@ func TestCheckHealthXIDIgnorelistAndRecovery(t *testing.T) {
 		}},
 		{event: recovery},
 		{event: xidEvent(gpu, 79), before: func() {
-			require.Equal(t, 1, gpu.reads, "ignored XID and recovery event must skip the read")
+			assert.Equal(t, 1, gpu.reads, "ignored XID and recovery event must skip the read")
 		}},
 		{event: recovery, before: func() {
-			require.Equal(t, 2, gpu.reads, "enabled XID must read the drain action")
+			assert.Equal(t, 2, gpu.reads, "enabled XID must read the drain action")
 			gpu.value = recoveryActionValue(nvml.GPU_RECOVERY_ACTION_NONE)
 		}},
 		{event: recovery, before: func() {
-			require.Equal(t, 3, gpu.reads, "first recovery event after the enabled XID must read NONE")
+			assert.Equal(t, 3, gpu.reads, "first recovery event after the enabled XID must read NONE")
 		}},
 	}, pluginapi.Healthy, pluginapi.Unhealthy, pluginapi.Healthy)
 	require.Equal(t, 3, gpu.reads, "duplicate recovery event must skip the read")
@@ -684,7 +721,7 @@ func TestCheckHealthRecoveryEventAfterStaleRead(t *testing.T) {
 		{event: recoveryEvent(gpu), before: func() {
 			gpu.value = recoveryActionValue(nvml.GPU_RECOVERY_ACTION_DRAIN_AND_RESET)
 		}},
-	}, pluginapi.Healthy, pluginapi.Healthy, pluginapi.Unhealthy)
+	}, pluginapi.Healthy, pluginapi.Unhealthy)
 	require.Equal(t, 3, gpu.reads)
 }
 
@@ -699,10 +736,10 @@ func TestCheckHealthFollowUpReadAfterRecheckWindow(t *testing.T) {
 	checkHealthReports(t, gpu, "", []waitResult{
 		{event: xidEvent(gpu, 79)},
 		{ret: nvml.ERROR_TIMEOUT, before: func() {
-			gpu.value = recoveryActionValue(nvml.GPU_RECOVERY_ACTION_DRAIN_AND_RESET)
+			gpu.setRecoveryAction(nvml.GPU_RECOVERY_ACTION_DRAIN_AND_RESET)
 			time.Sleep(2 * recoveryRecheckWindow)
 		}},
-	}, pluginapi.Healthy, pluginapi.Healthy, pluginapi.Unhealthy)
+	}, pluginapi.Healthy, pluginapi.Unhealthy)
 	require.Equal(t, 3, gpu.reads)
 }
 
@@ -720,7 +757,7 @@ func TestCheckHealthRecheckWindowEndsAfterOneRead(t *testing.T) {
 			time.Sleep(2 * recoveryRecheckWindow)
 		}},
 		{event: recoveryEvent(gpu)},
-	}, pluginapi.Healthy, pluginapi.Healthy, pluginapi.Healthy)
+	}, pluginapi.Healthy)
 	require.Equal(t, 3, gpu.reads)
 }
 
@@ -741,4 +778,275 @@ func TestCheckHealthNoRecheckWhenXIDReadsUnhealthy(t *testing.T) {
 		}},
 	}, pluginapi.Healthy, pluginapi.Unhealthy)
 	require.Equal(t, 2, gpu.reads)
+}
+
+const testParentUUID = "GPU-P"
+
+// With mixed MIG profiles every profile is a separate plugin. They must share one event set and
+// waiter, and a recovery action read on an event applies to every profile on that GPU.
+func TestHealthWatchSharesOneWaiterAcrossMixedMIGProfiles(t *testing.T) {
+	gpu := &healthGPUStub{uuid: testParentUUID}
+	lib := newHealthNvmlStub(gpu)
+	watch := newHealthWatch(lib)
+
+	health4g := make(chan *Device, 2)
+	health3g := make(chan *Device, 2)
+	stop4g := startHealth(t, &nvmlResourceManager{nvml: lib, watch: watch},
+		Devices{"MIG-4g": migDevice("MIG-4g")}, health4g)
+	stop3g := startHealth(t, &nvmlResourceManager{nvml: lib, watch: watch},
+		Devices{"MIG-3g": migDevice("MIG-3g")}, health3g)
+	waitForSubscribers(t, watch, 2)
+	requireHealth(t, health4g, "MIG-4g", pluginapi.Healthy)
+	requireHealth(t, health3g, "MIG-3g", pluginapi.Healthy)
+
+	gpu.setRecoveryAction(nvml.GPU_RECOVERY_ACTION_GPU_RESET)
+	sendEvent(t, lib, healthEvent{data: xidEvent(gpu, 79)})
+	requireHealth(t, health4g, "MIG-4g", pluginapi.Unhealthy)
+	requireHealth(t, health3g, "MIG-3g", pluginapi.Unhealthy)
+	stop4g()
+	stop3g()
+
+	require.Equal(t, int32(1), lib.eventSetCreates.Load(), "mixed MIG plugins must share one event set")
+	require.Equal(t, int32(1), gpu.registerCount.Load(), "the parent GPU must be registered once")
+	require.Equal(t, int32(1), lib.eventSet.freeCount.Load(), "the last subscriber must free the event set")
+	require.Equal(t, lib.inits.Load(), lib.shutdowns.Load(), "every NVML Init must be paired with a Shutdown")
+}
+
+func TestHealthWatchStalledSubscriberDoesNotBlockOthers(t *testing.T) {
+	gpu := &healthGPUStub{uuid: testParentUUID}
+	lib := newHealthNvmlStub(gpu)
+	watch := newHealthWatch(lib)
+
+	// Nothing reads this channel, as when a plugin has no ListAndWatch stream.
+	stalled := make(chan *Device)
+	healthy := make(chan *Device, 1)
+	defer startHealth(t, &nvmlResourceManager{nvml: lib, watch: watch},
+		Devices{"MIG-4g": migDevice("MIG-4g")}, stalled)()
+	defer startHealth(t, &nvmlResourceManager{nvml: lib, watch: watch},
+		Devices{"MIG-3g": migDevice("MIG-3g")}, healthy)()
+	waitForSubscribers(t, watch, 2)
+	requireHealth(t, healthy, "MIG-3g", pluginapi.Healthy)
+
+	// Each round changes the health of both plugins' devices. A blocking fan-out would stop at
+	// the stalled plugin, so the healthy plugin would miss the later events.
+	for range 3 {
+		gpu.setRecoveryAction(nvml.GPU_RECOVERY_ACTION_GPU_RESET)
+		sendEvent(t, lib, healthEvent{data: xidEvent(gpu, 79)})
+		requireHealth(t, healthy, "MIG-3g", pluginapi.Unhealthy)
+
+		gpu.setRecoveryAction(nvml.GPU_RECOVERY_ACTION_NONE)
+		sendEvent(t, lib, healthEvent{data: recoveryEvent(gpu)})
+		requireHealth(t, healthy, "MIG-3g", pluginapi.Healthy)
+	}
+}
+
+func TestCheckHealthReportsEachDeviceOnce(t *testing.T) {
+	lib := newHealthNvmlStub(&healthGPUStub{uuid: testParentUUID})
+	watch := newHealthWatch(lib)
+
+	health := make(chan *Device)
+	defer startHealth(t, &nvmlResourceManager{nvml: lib, watch: watch},
+		Devices{"MIG-4g": migDevice("MIG-4g")}, health)()
+	waitForSubscribers(t, watch, 1)
+	requireHealth(t, health, "MIG-4g", pluginapi.Healthy)
+
+	// A failing Wait is retried immediately, so a plugin that is not being read can see many
+	// events that each mark every device unhealthy.
+	for range 100 {
+		sendEvent(t, lib, healthEvent{ret: nvml.ERROR_UNKNOWN})
+	}
+
+	requireHealth(t, health, "MIG-4g", pluginapi.Unhealthy)
+	requireNoHealth(t, health)
+}
+
+func sendEvent(t *testing.T, lib *healthNvmlStub, event healthEvent) {
+	t.Helper()
+	select {
+	case lib.eventSet.events <- event:
+	case <-time.After(time.Second):
+		t.Fatal("watcher stopped waiting for events")
+	}
+}
+
+func requireHealth(t *testing.T, health <-chan *Device, id string, status string) {
+	t.Helper()
+	select {
+	case d := <-health:
+		require.Equal(t, id, d.ID)
+		require.Equal(t, status, d.Health)
+	case <-time.After(time.Second):
+		t.Fatalf("device %s was not marked %s", id, status)
+	}
+}
+
+func requireNoHealth(t *testing.T, health <-chan *Device) {
+	t.Helper()
+	select {
+	case d := <-health:
+		t.Fatalf("unexpected health update: %s marked %s", d.ID, d.Health)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func waitForSubscribers(t *testing.T, watch *healthWatch, count int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		watch.mu.Lock()
+		defer watch.mu.Unlock()
+		return len(watch.subs) == count
+	}, time.Second, 5*time.Millisecond)
+}
+
+func startHealth(t *testing.T, r *nvmlResourceManager, devices Devices, health chan<- *Device) func() {
+	t.Helper()
+	stop := make(chan any)
+	done := make(chan error, 1)
+	go func() {
+		done <- r.checkHealth(stop, devices, health)
+	}()
+	return func() {
+		close(stop)
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("checkHealth did not return")
+		}
+	}
+}
+
+func migDevice(id string) *Device {
+	return &Device{
+		Device: pluginapi.Device{ID: id},
+		Index:  "0:0",
+	}
+}
+
+// healthEventSetStub delivers events sent on its channel and otherwise times out quickly.
+type healthEventSetStub struct {
+	nvml.EventSet
+	events    chan healthEvent
+	freeCount atomic.Int32
+}
+
+func (e *healthEventSetStub) Wait(uint32) (nvml.EventData, nvml.Return) {
+	select {
+	case event := <-e.events:
+		return event.data, event.ret
+	case <-time.After(5 * time.Millisecond):
+		return nvml.EventData{}, nvml.ERROR_TIMEOUT
+	}
+}
+
+func (e *healthEventSetStub) Free() nvml.Return {
+	e.freeCount.Add(1)
+	return nvml.SUCCESS
+}
+
+type healthGPUStub struct {
+	nvml.Device
+	uuid          string
+	registerCount atomic.Int32
+
+	// The test goroutine changes the recovery action while checkHealth reads it.
+	mu     sync.Mutex
+	action nvml.DeviceGpuRecoveryAction
+}
+
+func (g *healthGPUStub) GetSupportedEventTypes() (uint64, nvml.Return) {
+	return uint64(nvml.EventTypeXidCriticalError | nvml.EventTypeGpuRecoveryAction | nvml.EventTypeDoubleBitEccError | nvml.EventTypeSingleBitEccError), nvml.SUCCESS
+}
+
+func (g *healthGPUStub) RegisterEvents(uint64, nvml.EventSet) nvml.Return {
+	g.registerCount.Add(1)
+	return nvml.SUCCESS
+}
+
+func (g *healthGPUStub) GetUUID() (string, nvml.Return) {
+	return g.uuid, nvml.SUCCESS
+}
+
+func (g *healthGPUStub) GetFieldValues(values []nvml.FieldValue) nvml.Return {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	values[0] = recoveryActionValue(g.action)
+	return nvml.SUCCESS
+}
+
+func (g *healthGPUStub) setRecoveryAction(action nvml.DeviceGpuRecoveryAction) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.action = action
+}
+
+type healthMigStub struct {
+	nvml.Device
+	parent *healthGPUStub
+	gi     int
+}
+
+func (m *healthMigStub) GetDeviceHandleFromMigDeviceHandle() (nvml.Device, nvml.Return) {
+	return m.parent, nvml.SUCCESS
+}
+
+func (m *healthMigStub) GetGpuInstanceId() (int, nvml.Return) {
+	return m.gi, nvml.SUCCESS
+}
+
+func (m *healthMigStub) GetComputeInstanceId() (int, nvml.Return) {
+	return 0, nvml.SUCCESS
+}
+
+type healthNvmlStub struct {
+	nvml.Interface
+	gpu             *healthGPUStub
+	migs            map[string]nvml.Device
+	eventSet        *healthEventSetStub
+	eventSetCreates atomic.Int32
+	inits           atomic.Int32
+	shutdowns       atomic.Int32
+}
+
+// newHealthNvmlStub returns an NVML stub with a 4g MIG device on GPU instance 1 and a 3g MIG
+// device on GPU instance 2 of gpu.
+func newHealthNvmlStub(gpu *healthGPUStub) *healthNvmlStub {
+	return &healthNvmlStub{
+		gpu: gpu,
+		migs: map[string]nvml.Device{
+			"MIG-4g": &healthMigStub{parent: gpu, gi: 1},
+			"MIG-3g": &healthMigStub{parent: gpu, gi: 2},
+		},
+		eventSet: &healthEventSetStub{events: make(chan healthEvent)},
+	}
+}
+
+func (n *healthNvmlStub) Init() nvml.Return {
+	n.inits.Add(1)
+	return nvml.SUCCESS
+}
+
+func (n *healthNvmlStub) Shutdown() nvml.Return {
+	n.shutdowns.Add(1)
+	return nvml.SUCCESS
+}
+
+func (n *healthNvmlStub) EventSetCreate() (nvml.EventSet, nvml.Return) {
+	n.eventSetCreates.Add(1)
+	return n.eventSet, nvml.SUCCESS
+}
+
+func (n *healthNvmlStub) DeviceGetCount() (int, nvml.Return) {
+	return 1, nvml.SUCCESS
+}
+
+func (n *healthNvmlStub) DeviceGetHandleByIndex(int) (nvml.Device, nvml.Return) {
+	return n.gpu, nvml.SUCCESS
+}
+
+func (n *healthNvmlStub) DeviceGetHandleByUUID(uuid string) (nvml.Device, nvml.Return) {
+	if d, ok := n.migs[uuid]; ok {
+		return d, nvml.SUCCESS
+	}
+	return nil, nvml.ERROR_NOT_FOUND
 }
